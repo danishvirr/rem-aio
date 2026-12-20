@@ -1,940 +1,1511 @@
-from utils.database import connect
-from utils import emojis
-
+import asyncio
+import json
+import re
 import discord
 from discord.ext import commands
 from discord.ui import View, Select, Button
-import asyncio
-import re
-import json
+from utils.database import connect
+from utils import emojis
 from utils.Tools import *
-from utils.cv2_compat import embed_to_view, embeds_to_view
-
+from utils.cv2_compat import embed_to_view
+# ==========================================
+# VARIABLE BUTTON
+# ==========================================
 class VariableButton(Button):
     def __init__(self, author):
-        super().__init__(label="Variables", style=discord.ButtonStyle.secondary)
+        super().__init__(
+            label="Variables",
+            style=discord.ButtonStyle.secondary
+        )
         self.author = author
-
     async def callback(self, interaction: discord.Interaction):
-        if interaction.user != self.author:
-            await interaction.response.send_message("Only the command author can use this button.", ephemeral=True)
-            return
-
+        if interaction.user.id != self.author.id:
+            return await interaction.response.send_message(
+                "Only the command author can use this button.",
+                ephemeral=True
+            )
         variables = {
-            "{user}": "Mentions the user (e.g., @UserName).",
-            "{user_avatar}": "The user's avatar URL.",
-            "{user_name}": "The user's username.",
-            "{user_id}": "The user's ID number.",
-            "{user_nick}": "The user's nickname in the server.",
-            "{user_joindate}": "The user's join date in the server (formatted as Day, Month Day, Year).",
-            "{user_createdate}": "The user's account creation date (formatted as Day, Month Day, Year).",
-            "{server_name}": "The server's name.",
-            "{server_id}": "The server's ID number.",
-            "{server_membercount}": "The server's total member count.",
-            "{server_icon}": "The server's icon URL."
+            "{user}": "Mentions the user.",
+            "{user_avatar}": "User's avatar URL.",
+            "{user_name}": "User's username.",
+            "{user_id}": "User's ID.",
+            "{user_nick}": "User's server nickname.",
+            "{user_joindate}": "User's server join date.",
+            "{user_createdate}": "User's account creation date.",
+            "{server_name}": "Server name.",
+            "{server_id}": "Server ID.",
+            "{server_membercount}": "Server member count.",
+            "{server_icon}": "Server icon URL.",
+            "{timestamp}": "Current timestamp."
         }
-        
-
         embed = discord.Embed(
             title="Available Placeholders",
             description="Use these placeholders in your welcome message:",
-            color=discord.Color(0x000000)
+            color=0x000000
         )
-
-        for var, desc in variables.items():
-            embed.add_field(name=var, value=desc, inline=False)
-
-        embed.set_footer(text="Add placeholders directly in the welcome message or embed fields.")
-        await interaction.response.send_message(view = embed_to_view(embed), ephemeral=True)
-
+        for variable, description in variables.items():
+            embed.add_field(
+                name=variable,
+                value=description,
+                inline=False
+            )
+        embed.set_footer(
+            text="Use placeholders in welcome messages and embed fields."
+        )
+        await interaction.response.send_message(
+            view=embed_to_view(embed),
+            ephemeral=True
+        )
+# ==========================================
+# WELCOMER COG
+# ==========================================
 class Welcomer(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-
-    async def cog_load(self) -> None:
+    # ======================================
+    # DATABASE
+    # ======================================
+    async def cog_load(self):
         await self._create_table()
-
     async def _create_table(self):
-        async with connect('welcome.db') as db:
+        async with connect("welcome.db") as db:
             await db.execute("""
-            CREATE TABLE IF NOT EXISTS welcome (
-                guild_id INTEGER PRIMARY KEY,
-                welcome_type TEXT,
-                welcome_message TEXT,
-                channel_id INTEGER,
-                embed_data TEXT,
-                auto_delete_duration INTEGER
-            )
+                CREATE TABLE IF NOT EXISTS welcome (
+                    guild_id INTEGER PRIMARY KEY,
+                    welcome_type TEXT,
+                    welcome_message TEXT,
+                    channel_id INTEGER,
+                    embed_data TEXT,
+                    auto_delete_duration INTEGER
+                )
             """)
+            # Migrate older databases if necessary.
+            async with db.execute(
+                "PRAGMA table_info(welcome)"
+            ) as cursor:
+                columns = await cursor.fetchall()
+            existing_columns = {
+                column[1] for column in columns
+            }
+            migrations = {
+                "welcome_type": "TEXT",
+                "welcome_message": "TEXT",
+                "channel_id": "INTEGER",
+                "embed_data": "TEXT",
+                "auto_delete_duration": "INTEGER"
+            }
+            for column, data_type in migrations.items():
+                if column not in existing_columns:
+                    await db.execute(
+                        f"ALTER TABLE welcome ADD COLUMN {column} {data_type}"
+                    )
             await db.commit()
-
-    @commands.hybrid_group(invoke_without_command=True, name="greet", help="Shows all the greet commands.")
+    async def _save_welcome_data(
+        self,
+        guild_id,
+        welcome_type,
+        message,
+        embed_data=None
+    ):
+        async with connect("welcome.db") as db:
+            await db.execute("""
+                INSERT INTO welcome (
+                    guild_id,
+                    welcome_type,
+                    welcome_message,
+                    channel_id,
+                    embed_data,
+                    auto_delete_duration
+                )
+                VALUES (?, ?, ?, NULL, ?, NULL)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    welcome_type = excluded.welcome_type,
+                    welcome_message = excluded.welcome_message,
+                    embed_data = excluded.embed_data
+            """, (
+                guild_id,
+                welcome_type,
+                message,
+                json.dumps(embed_data) if embed_data else None
+            ))
+            await db.commit()
+    # ======================================
+    # PLACEHOLDERS
+    # ======================================
+    def get_placeholders(self, member):
+        guild = member.guild
+        return {
+            "user": member.mention,
+            "user_avatar": member.display_avatar.url,
+            "user_name": member.name,
+            "user_id": member.id,
+            "user_nick": member.display_name,
+            "user_joindate": (
+                member.joined_at.strftime("%a, %b %d, %Y")
+                if member.joined_at else "Unknown"
+            ),
+            "user_createdate": member.created_at.strftime(
+                "%a, %b %d, %Y"
+            ),
+            "server_name": guild.name,
+            "server_id": guild.id,
+            "server_membercount": guild.member_count,
+            "server_icon": (
+                guild.icon.url if guild.icon else
+                "https://cdn.discordapp.com/embed/avatars/0.png"
+            ),
+            "timestamp": discord.utils.format_dt(
+                discord.utils.utcnow()
+            )
+        }
+    def safe_format(self, text, placeholders):
+        def replace_var(match):
+            variable = match.group(1).lower()
+            return str(
+                placeholders.get(variable, match.group(0))
+            )
+        return re.sub(
+            r"\{(\w+)\}",
+            replace_var,
+            text or ""
+        )
+    # ======================================
+    # MAIN COMMAND
+    # ======================================
+    @commands.hybrid_group(
+        invoke_without_command=True,
+        name="greet",
+        help="Shows all greet commands."
+    )
     @blacklist_check()
     @ignore_check()
-    async def greet(self, ctx: commands.Context):
+    async def greet(self, ctx):
         if ctx.subcommand_passed is None:
             await ctx.send_help(ctx.command)
             ctx.command.reset_cooldown(ctx)
-
-    @greet.command(name="setup", help="Configures a welcome message for new members joining the server. ")
+    # ======================================
+    # SETUP COMMAND
+    # ======================================
+    @greet.command(
+        name="setup",
+        help="Configures welcome messages."
+    )
     @blacklist_check()
     @ignore_check()
     @commands.has_permissions(administrator=True)
     @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
+    @commands.max_concurrency(
+        1,
+        per=commands.BucketType.default,
+        wait=False
+    )
     async def greet_setup(self, ctx):
-        async with connect('welcome.db') as db:
-            async with db.execute("SELECT * FROM welcome WHERE guild_id = ?", (ctx.guild.id,)) as cursor:
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                "SELECT 1 FROM welcome WHERE guild_id = ?",
+                (ctx.guild.id,)
+            ) as cursor:
                 row = await cursor.fetchone()
-        
         if row:
-            error = discord.Embed(description=f"A welcome message has already been set in {ctx.guild.name}. Use `{ctx.prefix}greet reset` to reconfigure.", color=0x000000)
-            error.set_author(name="Error", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            return await ctx.send(view = embed_to_view(error))
-            
-        options_view = View(timeout=600)
-
-        async def option_callback(interaction: discord.Interaction, button: Button):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
+            embed = discord.Embed(
+                description=(
+                    f"A welcome message is already configured in "
+                    f"**{ctx.guild.name}**.\n"
+                    f"Use `{ctx.prefix}greet reset` to reconfigure."
+                ),
+                color=0x000000
+            )
+            return await ctx.send(
+                view=embed_to_view(embed)
+            )
+        view = View(timeout=600)
+        async def option_callback(interaction, selected):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot interact with this setup.",
+                    ephemeral=True
+                )
             await interaction.response.defer()
-
-            if button.custom_id == "simple":
-                await interaction.message.delete()
+            await interaction.message.delete()
+            if selected == "simple":
                 await self.simple_setup(ctx)
-                
-            elif button.custom_id == "embed":
-                await interaction.message.delete()
+            elif selected == "embed":
                 await self.embed_setup(ctx)
-            elif button.custom_id == "cancel":
-                await interaction.message.delete()
-
-        button_simple = Button(label="Simple", style=discord.ButtonStyle.success, custom_id="simple")
-        button_simple.callback = lambda interaction: option_callback(interaction, button_simple)
-        options_view.add_item(button_simple)
-
-        button_embed = Button(label="Embed", style=discord.ButtonStyle.success, custom_id="embed")
-        button_embed.callback = lambda interaction: option_callback(interaction, button_embed)
-        options_view.add_item(button_embed)
-
-        button_cancel = Button(label="Cancel", style=discord.ButtonStyle.danger, custom_id="cancel")
-        button_cancel.callback = lambda interaction: option_callback(interaction, button_cancel)
-        options_view.add_item(button_cancel)
-
-        embed = discord.Embed(
+        simple = Button(
+            label="Simple",
+            style=discord.ButtonStyle.success
+        )
+        embed_button = Button(
+            label="Embed",
+            style=discord.ButtonStyle.success
+        )
+        cancel = Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger
+        )
+        simple.callback = lambda i: option_callback(i, "simple")
+        embed_button.callback = lambda i: option_callback(i, "embed")
+        async def cancel_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot interact with this setup.",
+                    ephemeral=True
+                )
+            await interaction.response.defer()
+            await interaction.message.delete()
+        cancel.callback = cancel_callback
+        view.add_item(simple)
+        view.add_item(embed_button)
+        view.add_item(cancel)
+        setup_embed = discord.Embed(
             title="Welcome Message Setup",
-            description="Choose the type of welcome message you want to create:",
+            description="Choose your welcome message type.",
             color=0x000000
         )
-
-        embed.add_field(
-            name=" Simple",
-            value="Send a plain text welcome message. You can use placeholders to personalize it.\n\n",
+        setup_embed.add_field(
+            name="Simple",
+            value="Send a plain text welcome message.",
             inline=False
         )
-        embed.add_field(
-            name=" Embed",
-            value="Send a welcome message in an embed format. You can customize the embed with a title, description, image, etc.",
+        setup_embed.add_field(
+            name="Embed",
+            value="Create a customizable welcome embed.",
             inline=False
         )
-
-        embed.set_footer(text="Click the buttons below to choose the welcome message type.", icon_url=self.bot.user.display_avatar.url)
-        
-
-        await ctx.send(view = embed_to_view(embed, view = options_view))
-
+        setup_embed.set_footer(
+            text="Select an option below.",
+            icon_url=self.bot.user.display_avatar.url
+        )
+        await ctx.send(
+            view=embed_to_view(setup_embed, view=view)
+        )
+    # ======================================
+    # SIMPLE SETUP
+    # ======================================
     async def simple_setup(self, ctx):
         setup_view = View(timeout=600)
-        first = View(timeout=600)
         message_content = []
-
-        placeholders = {
-            "user": ctx.author.mention,
-            "user_avatar": ctx.author.avatar.url if ctx.author.avatar else ctx.author.default_avatar.url,
-            "user_name": ctx.author.name,
-            "user_id": ctx.author.id,
-            "user_nick": ctx.author.display_name,
-            "user_joindate": ctx.author.joined_at.strftime("%a, %b %d, %Y"),
-            "user_createdate": ctx.author.created_at.strftime("%a, %b %d, %Y"),
-            "server_name": ctx.guild.name,
-            "server_id": ctx.guild.id,
-            "server_membercount": ctx.guild.member_count,
-            "server_icon": ctx.guild.icon.url if ctx.guild.icon else "https://cdn.discordapp.com/embed/avatars/0.png",
-            "timestamp": discord.utils.format_dt(ctx.message.created_at)
-        }
-
-        def safe_format(text):
-            placeholders_lower = {k.lower(): v for k, v in placeholders.items()}
-
-            def replace_var(match):
-                var_name = match.group(1).lower()
-                return str(placeholders_lower.get(var_name, f"{{{var_name}}}"))
-
-            return re.sub(r"\{(\w+)\}", replace_var, text or "")
-            
-
-        async def update_preview(content):
-            preview = safe_format(content)
-            await preview_message.edit(content=f"**Preview:** {preview}", view=setup_view)
-
-        first.add_item(VariableButton(ctx.author))
-
-        preview_message = await ctx.send("__**Simple Message Setup**__ \nEnter your welcome message here:", view=first)
-
-        async def submit_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
-            if message_content:
-                await self._save_welcome_data(ctx.guild.id, "simple", message_content[0])
-                await interaction.response.send_message(f"{emojis.TICK} Welcome message setup completed!")
-                for item in setup_view.children:
-                    item.disabled = True
-                await preview_message.edit(view=setup_view)
-            else:
-                await interaction.response.send_message("No message entered to submit.", ephemeral=True)
-
-        async def edit_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
-            await interaction.response.defer()
-            await ctx.send("Enter the updated welcome message:")
-            try:
-                msg = await self.bot.wait_for("message", timeout=600, check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                message_content.clear()
-                message_content.append(msg.content)
-                await update_preview(msg.content)
-            except asyncio.TimeoutError:
-                await ctx.send("Editing timed out.")
-
-        async def cancel_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
-            await preview_message.delete()
-
-        submit_button = Button(label="Submit", style=discord.ButtonStyle.success)
-        submit_button.callback = submit_callback
-        setup_view.add_item(submit_button)
-
-        edit_button = Button(label="Edit", style=discord.ButtonStyle.primary)
-        edit_button.callback = edit_callback
-        setup_view.add_item(edit_button)
-        setup_view.add_item(VariableButton(ctx.author))
-
-        cancel_button = Button(emoji=f"{emojis.ICONS_PLUS}", style=discord.ButtonStyle.secondary)
-        cancel_button.callback = cancel_callback
-        setup_view.add_item(cancel_button)
-
-        try:
-            msg = await self.bot.wait_for("message", timeout=600, check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-            message_content.append(msg.content)
-            await update_preview(msg.content)
-        except asyncio.TimeoutError:
-            await ctx.send("Setup timed out.")
-
-    
-    async def _save_welcome_data(self, guild_id, welcome_type, message, embed_data=None):
-        async with connect('welcome.db') as db:
-            await db.execute("""
-            INSERT OR REPLACE INTO welcome (guild_id, welcome_type, welcome_message, embed_data)
-            VALUES (?, ?, ?, ?)
-            """, (guild_id, welcome_type, message, json.dumps(embed_data) if embed_data else None))
-            await db.commit()
-
-    
-
-
-    async def embed_setup(self, ctx):
-        setup_view = View(timeout=600)
-        embed_data = {
-            "message": None,
-            "title": None,
-            "description": None,
-            "color": None,
-            "footer_text": None,
-            "footer_icon": None,
-            "author_name": None,
-            "author_icon": None,
-            "thumbnail": None,
-            "image": None,
-        }
-
-        placeholders = {
-            "user": ctx.author.mention,
-            "user_avatar": ctx.author.avatar.url if ctx.author.avatar else ctx.author.default_avatar.url,
-            "user_name": ctx.author.name,
-            "user_id": ctx.author.id,
-            "user_nick": ctx.author.display_name,
-            "user_joindate": ctx.author.joined_at.strftime("%a, %b %d, %Y"),
-            "user_createdate": ctx.author.created_at.strftime("%a, %b %d, %Y"),
-            "server_name": ctx.guild.name,
-            "server_id": ctx.guild.id,
-            "server_membercount": ctx.guild.member_count,
-            "server_icon": ctx.guild.icon.url if ctx.guild.icon else "https://cdn.discordapp.com/embed/avatars/0.png",
-            "timestamp": discord.utils.format_dt(ctx.message.created_at)
-        }
-
-        def safe_format(text):
-            placeholders_lower = {k.lower(): v for k, v in placeholders.items()}  
-
-            def replace_var(match):
-                var_name = match.group(1).lower()
-                return str(placeholders_lower.get(var_name, f"{{{var_name}}}"))
-
-            return re.sub(r"\{(\w+)\}", replace_var, text or "")
-            
-
-        async def update_preview():
-            content = safe_format(embed_data["message"]) or "Message Content."
-            embed = discord.Embed(
-    title=safe_format(embed_data["title"]) or "",
-    description=safe_format(embed_data["description"]) or "```Customize your welcome embed, take help of variables.```",
-    color=discord.Color(embed_data["color"]) if embed_data["color"] else discord.Color(0x2f3136)
-            )
-
-            
-            if embed_data["footer_text"]:
-                embed.set_footer(text=safe_format(embed_data["footer_text"]), icon_url=safe_format(embed_data["footer_icon"]) or None)
-            if embed_data["author_name"]:
-                embed.set_author(name=safe_format(embed_data["author_name"]), icon_url=safe_format(embed_data["author_icon"]) or None)
-            if embed_data["thumbnail"]:
-                embed.set_thumbnail(url=safe_format(embed_data["thumbnail"]))
-            if embed_data["image"]:
-                embed.set_image(url=safe_format(embed_data["image"]))
-
-            await preview_message.edit(content="**Embed Preview:** " + content, view = embed_to_view(embed, view = setup_view))
-
-        preview_message = await ctx.send("Configuring embed welcome message...")
-
-        async def handle_selection(interaction: discord.Interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
-
-            selected_option = select_menu.values[0]
-            await interaction.response.defer()
-
-            try:
-                if selected_option == "message":
-                    await ctx.send("Enter the welcome message content:")
-                    msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                    embed_data["message"] = msg.content
-
-                elif selected_option == "title":
-                    await ctx.send("Enter the embed title:")
-                    msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                    embed_data["title"] = msg.content
-
-                elif selected_option == "description":
-                    await ctx.send("Enter the embed description:")
-                    msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                    embed_data["description"] = msg.content
-
-                elif selected_option == "color":
-                    await ctx.send("Enter a hex color (e.g., #3498db or 3498db):")
-                    msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                    color_code = msg.content.lstrip("#")
-                    if all(c in "0123456789abcdefABCDEF" for c in color_code) and len(color_code) in {3, 6}:
-                        embed_data["color"] = int(color_code.lstrip("#"), 16)
-                    else:
-                        await ctx.send("Invalid color code. Please enter a valid hex color.")
-
-                elif selected_option in ["footer_text", "footer_icon", "author_name", "author_icon", "thumbnail", "image"]:
-                    await ctx.send(f"Enter the URL or text for {selected_option.replace('_', ' ')}:")
-                    msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                    url_or_text = msg.content
-                    if selected_option in ["footer_icon", "author_icon", "thumbnail", "image"]:
-                        if url_or_text.startswith("http") or url_or_text in ["{user_avatar}", "{server_icon}"]:
-                            embed_data[selected_option] = url_or_text
-                        else:
-                            await ctx.send("Invalid URL. Please enter a valid image URL or a supported placeholder ({user_avatar} or {server_icon}).")
-                    else:
-                        embed_data[selected_option] = url_or_text
-
-                await update_preview()
-                await interaction.followup.send(f"{selected_option.capitalize()} updated.", ephemeral=True)
-            except asyncio.TimeoutError:
-                await ctx.send("You took too long to respond. Please try again.")
-            except Exception as e:
-                await ctx.send(f"An error occurred: {e}")
-
-        select_menu = Select(
-            placeholder="Choose an option to edit the Embed",
-            options=[
-                discord.SelectOption(label="Message Content", value="message"),
-                discord.SelectOption(label="Title", value="title"),
-                discord.SelectOption(label="Description", value="description"),
-                discord.SelectOption(label="Color", value="color"),
-                discord.SelectOption(label="Footer Text", value="footer_text"),
-                discord.SelectOption(label="Footer Icon", value="footer_icon"),
-                discord.SelectOption(label="Author Name", value="author_name"),
-                discord.SelectOption(label="Author Icon", value="author_icon"),
-                discord.SelectOption(label="Thumbnail", value="thumbnail"),
-                discord.SelectOption(label="Image", value="image")
-            ]
+        placeholders = self.get_placeholders(ctx.author)
+        def format_message(content):
+            return self.safe_format(content, placeholders)
+        preview_message = await ctx.send(
+            "__**Simple Message Setup**__\n"
+            "Enter your welcome message below:",
+            view=View(timeout=600)
         )
-        select_menu.callback = handle_selection
-        setup_view.add_item(select_menu)
-
+        first_view = View(timeout=600)
+        first_view.add_item(VariableButton(ctx.author))
+        await preview_message.edit(view=first_view)
+        try:
+            msg = await self.bot.wait_for(
+                "message",
+                timeout=600,
+                check=lambda m: (
+                    m.author.id == ctx.author.id
+                    and m.channel.id == ctx.channel.id
+                )
+            )
+            message_content.append(msg.content)
+            preview = format_message(msg.content)
+            await preview_message.edit(
+                content=f"**Preview:**\n{preview}",
+                view=setup_view
+            )
+        except asyncio.TimeoutError:
+            return await ctx.send(
+                "Welcome setup timed out."
+            )
         async def submit_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
-            if not any(embed_data[key] for key in ["title", "description"]):
-                await interaction.response.send_message("Please provide at least a title or an description before submitting.", ephemeral=True)
-                return
-
-            await self._save_welcome_data(ctx.guild.id, "embed", embed_data["message"] or "", embed_data)
-            await interaction.response.send_message(f"{emojis.TICK} Embed welcome message setup completed!")
-
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot use this button.",
+                    ephemeral=True
+                )
+            if not message_content:
+                return await interaction.response.send_message(
+                    "Please enter a welcome message first.",
+                    ephemeral=True
+                )
+            await self._save_welcome_data(
+                ctx.guild.id,
+                "simple",
+                message_content[0]
+            )
+            await interaction.response.send_message(
+                f"{emojis.TICK} Welcome message setup completed!"
+            )
             for item in setup_view.children:
                 item.disabled = True
             await preview_message.edit(view=setup_view)
-
-        submit_button = Button(label="Submit", style=discord.ButtonStyle.success)
+        async def edit_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot use this button.",
+                    ephemeral=True
+                )
+            await interaction.response.send_message(
+                "Enter the updated welcome message.",
+                ephemeral=True
+            )
+            try:
+                msg = await self.bot.wait_for(
+                    "message",
+                    timeout=600,
+                    check=lambda m: (
+                        m.author.id == ctx.author.id
+                        and m.channel.id == ctx.channel.id
+                    )
+                )
+                message_content.clear()
+                message_content.append(msg.content)
+                await preview_message.edit(
+                    content=(
+                        "**Preview:**\n"
+                        + format_message(msg.content)
+                    ),
+                    view=setup_view
+                )
+            except asyncio.TimeoutError:
+                await ctx.send("Editing timed out.")
+        async def cancel_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot use this button.",
+                    ephemeral=True
+                )
+            await interaction.response.defer()
+            await preview_message.delete()
+        submit_button = Button(
+            label="Submit",
+            style=discord.ButtonStyle.success
+        )
+        edit_button = Button(
+            label="Edit",
+            style=discord.ButtonStyle.primary
+        )
+        cancel_button = Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger
+        )
         submit_button.callback = submit_callback
+        edit_button.callback = edit_callback
+        cancel_button.callback = cancel_callback
+        setup_view.add_item(submit_button)
+        setup_view.add_item(edit_button)
+        setup_view.add_item(VariableButton(ctx.author))
+        setup_view.add_item(cancel_button)
+    # ======================================
+    # EMBED SETUP
+    # ======================================
+    async def embed_setup(self, ctx):
+        setup_view = View(timeout=600)
+        embed_data = {
+            "message": "",
+            "title": "",
+            "description": "",
+            "color": None,
+            "footer_text": "",
+            "footer_icon": "",
+            "author_name": "",
+            "author_icon": "",
+            "thumbnail": "",
+            "image": ""
+        }
+        placeholders = self.get_placeholders(ctx.author)
+        async def update_preview():
+            content = self.safe_format(
+                embed_data["message"],
+                placeholders
+            ) or None
+            color = embed_data["color"]
+            embed = discord.Embed(
+                title=self.safe_format(
+                    embed_data["title"], placeholders
+                ) or None,
+                description=self.safe_format(
+                    embed_data["description"], placeholders
+                ) or "Customize your welcome embed.",
+                color=(
+                    discord.Color(color)
+                    if isinstance(color, int)
+                    else discord.Color(0x2f3136)
+                )
+            )
+            if embed_data["footer_text"]:
+                footer_icon = self.safe_format(
+                    embed_data["footer_icon"],
+                    placeholders
+                )
+                embed.set_footer(
+                    text=self.safe_format(
+                        embed_data["footer_text"],
+                        placeholders
+                    ),
+                    icon_url=footer_icon or None
+                )
+            if embed_data["author_name"]:
+                author_icon = self.safe_format(
+                    embed_data["author_icon"],
+                    placeholders
+                )
+                embed.set_author(
+                    name=self.safe_format(
+                        embed_data["author_name"],
+                        placeholders
+                    ),
+                    icon_url=author_icon or None
+                )
+            if embed_data["thumbnail"]:
+                embed.set_thumbnail(
+                    url=self.safe_format(
+                        embed_data["thumbnail"],
+                        placeholders
+                    )
+                )
+            if embed_data["image"]:
+                embed.set_image(
+                    url=self.safe_format(
+                        embed_data["image"],
+                        placeholders
+                    )
+                )
+            await preview_message.edit(
+                content=f"**Embed Preview:** {content or ''}",
+                view=embed_to_view(embed, view=setup_view)
+            )
+        preview_message = await ctx.send(
+            "Configuring embed welcome message..."
+        )
+        options = [
+            discord.SelectOption(
+                label="Message Content",
+                value="message"
+            ),
+            discord.SelectOption(
+                label="Title",
+                value="title"
+            ),
+            discord.SelectOption(
+                label="Description",
+                value="description"
+            ),
+            discord.SelectOption(
+                label="Color",
+                value="color"
+            ),
+            discord.SelectOption(
+                label="Footer Text",
+                value="footer_text"
+            ),
+            discord.SelectOption(
+                label="Footer Icon",
+                value="footer_icon"
+            ),
+            discord.SelectOption(
+                label="Author Name",
+                value="author_name"
+            ),
+            discord.SelectOption(
+                label="Author Icon",
+                value="author_icon"
+            ),
+            discord.SelectOption(
+                label="Thumbnail",
+                value="thumbnail"
+            ),
+            discord.SelectOption(
+                label="Image",
+                value="image"
+            )
+        ]
+        select_menu = Select(
+            placeholder="Choose an option to edit",
+            options=options
+        )
+        async def handle_selection(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot use this menu.",
+                    ephemeral=True
+                )
+            selected = select_menu.values[0]
+            await interaction.response.send_message(
+                f"Enter the value for **{selected.replace('_', ' ')}**.",
+                ephemeral=True
+            )
+            try:
+                msg = await self.bot.wait_for(
+                    "message",
+                    timeout=600,
+                    check=lambda m: (
+                        m.author.id == ctx.author.id
+                        and m.channel.id == ctx.channel.id
+                    )
+                )
+                value = msg.content.strip()
+                if selected == "color":
+                    color_code = value.lstrip("#")
+                    if not re.fullmatch(
+                        r"(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})",
+                        color_code
+                    ):
+                        return await ctx.send(
+                            "Invalid hex color. Example: `#3498db`."
+                        )
+                    embed_data["color"] = int(
+                        color_code,
+                        16
+                    )
+                elif selected in [
+                    "footer_icon",
+                    "author_icon",
+                    "thumbnail",
+                    "image"
+                ]:
+                    if value not in [
+                        "{user_avatar}",
+                        "{server_icon}"
+                    ] and not re.match(
+                        r"^https?://",
+                        value,
+                        re.IGNORECASE
+                    ):
+                        return await ctx.send(
+                            "Please enter a valid HTTP or HTTPS image URL "
+                            "or a supported placeholder."
+                        )
+                    embed_data[selected] = value
+                else:
+                    embed_data[selected] = value
+                await update_preview()
+                await ctx.send(
+                    f"{emojis.TICK} {selected.replace('_', ' ').title()} updated."
+                )
+            except asyncio.TimeoutError:
+                await ctx.send(
+                    "You took too long to respond."
+                )
+        select_menu.callback = handle_selection
+        async def submit_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot use this button.",
+                    ephemeral=True
+                )
+            if not (
+                embed_data["title"]
+                or embed_data["description"]
+            ):
+                return await interaction.response.send_message(
+                    "Please provide at least a title or description.",
+                    ephemeral=True
+                )
+            await self._save_welcome_data(
+                ctx.guild.id,
+                "embed",
+                embed_data["message"],
+                embed_data
+            )
+            await interaction.response.send_message(
+                f"{emojis.TICK} Embed welcome setup completed!"
+            )
+            for item in setup_view.children:
+                item.disabled = True
+            await preview_message.edit(
+                view=embed_to_view(
+                    discord.Embed(
+                        title=embed_data["title"],
+                        description=embed_data["description"]
+                    ),
+                    view=setup_view
+                )
+            )
+        async def cancel_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "You cannot use this button.",
+                    ephemeral=True
+                )
+            await interaction.response.defer()
+            await preview_message.delete()
+        submit_button = Button(
+            label="Submit",
+            style=discord.ButtonStyle.success
+        )
+        cancel_button = Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger
+        )
+        submit_button.callback = submit_callback
+        cancel_button.callback = cancel_callback
+        setup_view.add_item(select_menu)
         setup_view.add_item(submit_button)
         setup_view.add_item(VariableButton(ctx.author))
-
-        async def cancel_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("You cannot interact with this setup.", ephemeral=True)
-                return
-            await preview_message.delete()
-            await interaction.response.send_message("Embed setup cancelled.", ephemeral=True)
-
-        cancel_button = Button(label="Cancel", style=discord.ButtonStyle.danger)
-        cancel_button.callback = cancel_callback
         setup_view.add_item(cancel_button)
-
         await update_preview()
-
-    
-
-    @greet.command(name="reset", aliases=["disable"], help="Resets and deletes the current welcome configuration for the server.")
+    # ======================================
+    # RESET COMMAND
+    # ======================================
+    @greet.command(
+        name="reset",
+        aliases=["disable"],
+        help="Resets welcome configuration."
+    )
     @blacklist_check()
     @ignore_check()
     @commands.has_permissions(administrator=True)
     @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
     async def greet_reset(self, ctx):
-        async with connect('welcome.db') as db:
-            cursor = await db.execute("SELECT 1 FROM welcome WHERE guild_id = ?", (ctx.guild.id,))
-            is_set_up = await cursor.fetchone()
-
-        if not is_set_up: 
-            error = discord.Embed(description=f"No welcome message has been set for {ctx.guild.name}! Please set a welcome message first using `{ctx.prefix}greet setup`", color=0x000000)
-            error.set_author(name="Greet is not configured!", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            return await ctx.send(view = embed_to_view(error))
-            
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                "SELECT 1 FROM welcome WHERE guild_id = ?",
+                (ctx.guild.id,)
+            ) as cursor:
+                exists = await cursor.fetchone()
+        if not exists:
+            return await ctx.send(
+                f"No welcome configuration found. "
+                f"Use `{ctx.prefix}greet setup`."
+            )
         embed = discord.Embed(
             title="Are you sure?",
-            description="This will remove all welcome configurations & data related to welcome messages for this server!",
+            description=(
+                "This will remove all welcome configurations "
+                "for this server."
+            ),
             color=0x000000
         )
-
-        yes_button = Button(label="Confirm", style=discord.ButtonStyle.danger)
-        no_button = Button(label="Cancel", style=discord.ButtonStyle.secondary)
-
-        async def yes_button_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("Only the command author can confirm this action.", ephemeral=True)
-                return
-
-            async with connect('welcome.db') as db:
-                await db.execute("DELETE FROM welcome WHERE guild_id = ?", (ctx.guild.id,))
+        view = View(timeout=60)
+        yes = Button(
+            label="Confirm",
+            style=discord.ButtonStyle.danger
+        )
+        no = Button(
+            label="Cancel",
+            style=discord.ButtonStyle.secondary
+        )
+        async def yes_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "Only the command author can confirm.",
+                    ephemeral=True
+                )
+            async with connect("welcome.db") as db:
+                await db.execute(
+                    "DELETE FROM welcome WHERE guild_id = ?",
+                    (ctx.guild.id,)
+                )
                 await db.commit()
-
-            embed.color = discord.Color(0x000000)
             embed.title = f"{emojis.TICK} Success"
-            embed.description = "Welcome message configuration has been successfully reset."
-            await interaction.message.edit(view = embed_to_view(embed, view = None))
-
-        async def no_button_callback(interaction):
-            if interaction.user != ctx.author:
-                await interaction.response.send_message("Only the command author can cancel this action.", ephemeral=True)
-                return
-
-            embed.color = discord.Color(0x000000)
+            embed.description = (
+                "Welcome configuration successfully reset."
+            )
+            for item in view.children:
+                item.disabled = True
+            await interaction.response.edit_message(
+                view=embed_to_view(embed, view=view)
+            )
+        async def no_callback(interaction):
+            if interaction.user.id != ctx.author.id:
+                return await interaction.response.send_message(
+                    "Only the command author can cancel.",
+                    ephemeral=True
+                )
             embed.title = "Cancelled"
-            embed.description = "Greet Reset operation has been cancelled."
-            await interaction.message.edit(view = embed_to_view(embed, view = None))
-
-        yes_button.callback = yes_button_callback
-        no_button.callback = no_button_callback
-
-        view = View()
-        view.add_item(yes_button)
-        view.add_item(no_button)
-
-        await ctx.send(view = embed_to_view(embed, view = view))
-        
-
-    @greet.command(name="channel", help="Sets the channel where welcome messages will be sent.")
+            embed.description = "Reset operation cancelled."
+            for item in view.children:
+                item.disabled = True
+            await interaction.response.edit_message(
+                view=embed_to_view(embed, view=view)
+            )
+        yes.callback = yes_callback
+        no.callback = no_callback
+        view.add_item(yes)
+        view.add_item(no)
+        await ctx.send(
+            view=embed_to_view(embed, view=view)
+        )
+    # ======================================
+    # CHANNEL COMMAND
+    # ======================================
+    @greet.command(
+        name="channel",
+        help="Sets the welcome channel."
+    )
     @blacklist_check()
     @ignore_check()
     @commands.has_permissions(administrator=True)
     @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
     async def greet_channel(self, ctx):
-        async with connect('welcome.db') as db:
-            async with db.execute("SELECT welcome_type, channel_id FROM welcome WHERE guild_id = ?", (ctx.guild.id,)) as cursor:
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                """
+                SELECT welcome_type, channel_id
+                FROM welcome
+                WHERE guild_id = ?
+                """,
+                (ctx.guild.id,)
+            ) as cursor:
                 result = await cursor.fetchone()
-                welcome_message = result[0] if result else None
-                welcome_channel = ctx.guild.get_channel(result[1]) if result and result[1] else None
-
-        if not welcome_message:
-            error = discord.Embed(description=f"No welcome message has been set for {ctx.guild.name}! Please set a welcome message first using `{ctx.prefix}greet setup`", color=0x000000)
-            error.set_author(name="Greet is not configured!", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            await ctx.send(view = embed_to_view(error))
-            return
-
-        channels = ctx.guild.text_channels
-        chunk_size = 25
-        chunks = [channels[i:i + chunk_size] for i in range(0, len(channels), chunk_size)]
+        if not result:
+            return await ctx.send(
+                f"Configure welcome messages first using "
+                f"`{ctx.prefix}greet setup`."
+            )
+        channels = sorted(
+            ctx.guild.text_channels,
+            key=lambda c: c.position
+        )
+        if not channels:
+            return await ctx.send(
+                "No text channels available."
+            )
+        current_channel = (
+            ctx.guild.get_channel(result[1])
+            if result[1] else None
+        )
+        chunks = [
+            channels[i:i + 25]
+            for i in range(0, len(channels), 25)
+        ]
         current_page = 0
-
+        embed = discord.Embed(
+            title=f"Welcome Channel | {ctx.guild.name}",
+            description=(
+                f"Current Channel: "
+                f"{current_channel.mention if current_channel else 'None'}"
+            ),
+            color=0x000000
+        )
         def generate_view(page):
-            select_menu = Select(
-                placeholder="Select a channel for welcome messages",
+            view = View(timeout=180)
+            select = Select(
+                placeholder="Select welcome channel",
                 options=[
-                    discord.SelectOption(label=channel.name, emoji=f"{emojis.ICONS_CHANNEL}", value=str(channel.id))
+                    discord.SelectOption(
+                        label=channel.name[:100],
+                        value=str(channel.id),
+                        default=(
+                            current_channel is not None
+                            and channel.id == current_channel.id
+                        )
+                    )
                     for channel in chunks[page]
                 ]
             )
-
-            async def select_callback(interaction: discord.Interaction):
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to set the welcome channel.", ephemeral=True)
-                    return
-
-                selected_channel_id = int(select_menu.values[0])
-                selected_channel = ctx.guild.get_channel(selected_channel_id)
-
-                async with connect('welcome.db') as db:
-                    await db.execute("UPDATE welcome SET channel_id = ? WHERE guild_id = ?", (selected_channel_id, ctx.guild.id))
+            async def select_callback(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot use this menu.",
+                        ephemeral=True
+                    )
+                channel = ctx.guild.get_channel(
+                    int(select.values[0])
+                )
+                if channel is None:
+                    return await interaction.response.send_message(
+                        "Channel not found.",
+                        ephemeral=True
+                    )
+                permissions = channel.permissions_for(
+                    ctx.guild.me
+                )
+                if not permissions.send_messages:
+                    return await interaction.response.send_message(
+                        "I cannot send messages in that channel.",
+                        ephemeral=True
+                    )
+                async with connect("welcome.db") as db:
+                    await db.execute(
+                        """
+                        UPDATE welcome
+                        SET channel_id = ?
+                        WHERE guild_id = ?
+                        """,
+                        (channel.id, ctx.guild.id)
+                    )
                     await db.commit()
-
-                embed.description = f"Current Welcome Channel: {selected_channel.mention}"
-                await interaction.response.edit_message(view = embed_to_view(embed, view = None))
-                await ctx.send(f"{emojis.TICK} Welcome channel has been set to {selected_channel.mention}")
-
-            select_menu.callback = select_callback
-
-            next_button = Button(label="Next List of Channels", style=discord.ButtonStyle.secondary, disabled=page >= len(chunks) - 1)
-            previous_button = Button(label="Previous", style=discord.ButtonStyle.secondary, disabled=page <= 0)
-
-            async def next_callback(interaction: discord.Interaction):
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to navigate these menus.", ephemeral=True)
-                    return
-                nonlocal current_page
-                current_page += 1
-                await interaction.response.edit_message(view = embed_to_view(embed, view = generate_view(current_page)))
-
-            async def previous_callback(interaction: discord.Interaction):
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to navigate these menus.", ephemeral=True)
-                    return
+                embed.description = (
+                    f"Current Channel: {channel.mention}"
+                )
+                await interaction.response.edit_message(
+                    view=embed_to_view(embed, view=None)
+                )
+                await ctx.send(
+                    f"{emojis.TICK} Welcome channel set to {channel.mention}."
+                )
+            select.callback = select_callback
+            view.add_item(select)
+            previous = Button(
+                label="Previous",
+                style=discord.ButtonStyle.secondary,
+                disabled=page == 0
+            )
+            next_button = Button(
+                label="Next",
+                style=discord.ButtonStyle.secondary,
+                disabled=page >= len(chunks) - 1
+            )
+            async def previous_callback(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot use this menu.",
+                        ephemeral=True
+                    )
                 nonlocal current_page
                 current_page -= 1
-                await interaction.response.edit_message(view = embed_to_view(embed, view = generate_view(current_page)))
-
+                await interaction.response.edit_message(
+                    view=embed_to_view(
+                        embed,
+                        view=generate_view(current_page)
+                    )
+                )
+            async def next_callback(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot use this menu.",
+                        ephemeral=True
+                    )
+                nonlocal current_page
+                current_page += 1
+                await interaction.response.edit_message(
+                    view=embed_to_view(
+                        embed,
+                        view=generate_view(current_page)
+                    )
+                )
+            previous.callback = previous_callback
             next_button.callback = next_callback
-            previous_button.callback = previous_callback
-
-            view = View()
-            view.add_item(select_menu)
-            view.add_item(previous_button)
+            view.add_item(previous)
             view.add_item(next_button)
             return view
-
+        await ctx.send(
+            view=embed_to_view(
+                embed,
+                view=generate_view(current_page)
+            )
+        )
+    # ======================================
+    # TEST COMMAND
+    # ======================================
+    @greet.command(
+        name="test",
+        help="Tests the welcome message."
+    )
+    @blacklist_check()
+    @ignore_check()
+    @commands.has_permissions(administrator=True)
+    @commands.cooldown(1, 6, commands.BucketType.user)
+    async def greet_test(self, ctx):
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                """
+                SELECT welcome_type, welcome_message,
+                       channel_id, embed_data
+                FROM welcome
+                WHERE guild_id = ?
+                """,
+                (ctx.guild.id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        if not row:
+            return await ctx.send(
+                f"No welcome configuration found. "
+                f"Use `{ctx.prefix}greet setup`."
+            )
+        welcome_type, welcome_message, channel_id, embed_data = row
+        channel = ctx.guild.get_channel(channel_id) if channel_id else None
+        if channel is None:
+            return await ctx.send(
+                f"Welcome channel not set. Use `{ctx.prefix}greet channel`."
+            )
+        placeholders = self.get_placeholders(ctx.author)
+        if welcome_type == "simple":
+            if not welcome_message:
+                return await ctx.send(
+                    "Welcome message is empty."
+                )
+            await channel.send(
+                self.safe_format(
+                    welcome_message,
+                    placeholders
+                )
+            )
+        elif welcome_type == "embed":
+            try:
+                data = json.loads(embed_data or "{}")
+                color = data.get("color")
+                embed = discord.Embed(
+                    title=self.safe_format(
+                        data.get("title"),
+                        placeholders
+                    ) or None,
+                    description=self.safe_format(
+                        data.get("description"),
+                        placeholders
+                    ) or None,
+                    color=(
+                        discord.Color(color)
+                        if isinstance(color, int)
+                        else discord.Color(0x2f3136)
+                    )
+                )
+                if data.get("footer_text"):
+                    embed.set_footer(
+                        text=self.safe_format(
+                            data["footer_text"],
+                            placeholders
+                        ),
+                        icon_url=self.safe_format(
+                            data.get("footer_icon"),
+                            placeholders
+                        ) or None
+                    )
+                if data.get("author_name"):
+                    embed.set_author(
+                        name=self.safe_format(
+                            data["author_name"],
+                            placeholders
+                        ),
+                        icon_url=self.safe_format(
+                            data.get("author_icon"),
+                            placeholders
+                        ) or None
+                    )
+                if data.get("thumbnail"):
+                    embed.set_thumbnail(
+                        url=self.safe_format(
+                            data["thumbnail"],
+                            placeholders
+                        )
+                    )
+                if data.get("image"):
+                    embed.set_image(
+                        url=self.safe_format(
+                            data["image"],
+                            placeholders
+                        )
+                    )
+                content = self.safe_format(
+                    data.get("message"),
+                    placeholders
+                ) or None
+                await channel.send(
+                    content=content,
+                    embed=embed
+                )
+            except (ValueError, TypeError, KeyError) as error:
+                await ctx.send(
+                    f"Invalid embed configuration: {error}"
+                )
+    # ======================================
+    # CONFIG COMMAND
+    # ======================================
+    @greet.command(
+        name="config",
+        help="Shows welcome configuration."
+    )
+    @blacklist_check()
+    @ignore_check()
+    @commands.has_permissions(administrator=True)
+    @commands.cooldown(1, 6, commands.BucketType.user)
+    async def greet_config(self, ctx):
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                "SELECT * FROM welcome WHERE guild_id = ?",
+                (ctx.guild.id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        if not row:
+            return await ctx.send(
+                f"No welcome configuration found. "
+                f"Use `{ctx.prefix}greet setup`."
+            )
+        (
+            guild_id,
+            welcome_type,
+            welcome_message,
+            channel_id,
+            embed_data,
+            auto_delete_duration
+        ) = row
         embed = discord.Embed(
-            title=f"Welcome Channel for {ctx.guild.name}",
-            description=f"Current Welcome Channel: {welcome_channel.mention if welcome_channel else 'None'}",
+            title=f"Greet Configuration | {ctx.guild.name}",
             color=0x000000
         )
-        embed.set_footer(text="Use the dropdown menu to select a channel. Navigate pages if needed.")
-
-        await ctx.send(view = embed_to_view(embed, view = generate_view(current_page)))
-
-
-
-    @greet.command(name="test", help="Sends a test welcome message to preview the setup.")
-    @blacklist_check()
-    @ignore_check()
-    @commands.has_permissions(administrator=True)
-    @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
-    async def greet_test(self, ctx):
-        async with connect('welcome.db') as db:
-            async with db.execute("SELECT welcome_type, welcome_message, channel_id, embed_data FROM welcome WHERE guild_id = ?", (ctx.guild.id,)) as cursor:
-                row = await cursor.fetchone()
-
-        if row is None:
-            error = discord.Embed(description=f"No welcome message has been set for {ctx.guild.name}! Please set a welcome message first using `{ctx.prefix}greet setup`", color=0x000000)
-            error.set_author(name="Greet is not configured!", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            await ctx.send(view = embed_to_view(error))
-            return
-
-        welcome_type, welcome_message, channel_id, embed_data = row
-        welcome_channel = self.bot.get_channel(channel_id)
-
-        if not welcome_channel:
-            error2 = discord.Embed(description=f"Welcome channel not set or invalid. Use `{ctx.prefix}greet channel` to set one.", color=0x000000)
-            error2.set_author(name="Channel not set", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            await ctx.send(view = embed_to_view(error2))
-            return
-
-        placeholders = {
-            "user": ctx.author.mention,
-            "user_avatar": ctx.author.avatar.url if ctx.author.avatar else ctx.author.default_avatar.url,
-            "user_name": ctx.author.name,
-            "user_id": ctx.author.id,
-            "user_nick": ctx.author.display_name,
-            "user_joindate": ctx.author.joined_at.strftime("%a, %b %d, %Y"),
-            "user_createdate": ctx.author.created_at.strftime("%a, %b %d, %Y"),
-            "server_name": ctx.guild.name,
-            "server_id": ctx.guild.id,
-            "server_membercount": ctx.guild.member_count,
-            "server_icon": ctx.guild.icon.url if ctx.guild.icon else "https://cdn.discordapp.com/embed/avatars/0.png",
-            "timestamp": discord.utils.format_dt(ctx.message.created_at)
-        }
-
-        def safe_format(text):
-            placeholders_lower = {k.lower(): v for k, v in placeholders.items()}  
-
-            def replace_var(match):
-                var_name = match.group(1).lower()  
-                return str(placeholders_lower.get(var_name, f"{{{var_name}}}"))
-
-            return re.sub(r"\{(\w+)\}", replace_var, text or "")
-            
-
-        if welcome_type == "simple" and welcome_message:
-            await welcome_channel.send(safe_format(welcome_message))
-
-        elif welcome_type == "embed" and embed_data:
+        embed.add_field(
+            name="Response Type",
+            value=welcome_type.title() if welcome_type else "None",
+            inline=False
+        )
+        if welcome_type == "simple":
+            embed.add_field(
+                name="Message Content",
+                value=(welcome_message or "None")[:1024],
+                inline=False
+            )
+        else:
             try:
-                embed_info = json.loads(embed_data) 
-                color_value = embed_info.get("color", None)
-
-                
-                embed_color = 0x2f3136
-
-                
-                if color_value and isinstance(color_value, str) and color_value.startswith("#"):
-                    embed_color = discord.Color(int(color_value.lstrip("#"), 16))
-                elif isinstance(color_value, int): 
-                    embed_color = discord.Color(color_value)
-
-            except (ValueError, SyntaxError, json.JSONDecodeError):
-                await ctx.send("Invalid embed data format. Please reconfigure.")
-                return
-
-            content = safe_format(embed_info.get("message", "")) or None
-            embed = discord.Embed(
-                title=safe_format(embed_info.get("title", "")),
-                description=safe_format(embed_info.get("description", "")),
-                color=embed_color
-            )
-            embed.timestamp = discord.utils.utcnow()
-
-
-            if embed_info.get("footer_text"):
-                embed.set_footer(
-                    text=safe_format(embed_info["footer_text"]),
-                    icon_url=safe_format(embed_info.get("footer_icon", ""))
+                data = json.loads(embed_data or "{}")
+                for key, value in data.items():
+                    text = str(value or "None")
+                    embed.add_field(
+                        name=key.replace("_", " ").title(),
+                        value=text[:1024],
+                        inline=False
+                    )
+            except (ValueError, TypeError):
+                embed.add_field(
+                    name="Embed Data",
+                    value="Invalid embed configuration.",
+                    inline=False
                 )
-            if embed_info.get("author_name"):
-                embed.set_author(
-                    name=safe_format(embed_info["author_name"]),
-                    icon_url=safe_format(embed_info.get("author_icon", ""))
-                )
-            if embed_info.get("thumbnail"):
-                embed.set_thumbnail(url=safe_format(embed_info["thumbnail"]))
-            if embed_info.get("image"):
-                embed.set_image(url=safe_format(embed_info["image"]))
-
-            await welcome_channel.send(content=content, view = embed_to_view(embed))
-
-
-
-    @greet.command(name="config", help="Shows the current welcome configuration.")
+        channel = (
+            ctx.guild.get_channel(channel_id)
+            if channel_id else None
+        )
+        embed.add_field(
+            name="Welcome Channel",
+            value=channel.mention if channel else "None",
+            inline=False
+        )
+        embed.add_field(
+            name="Auto Delete",
+            value=(
+                f"{auto_delete_duration} seconds"
+                if auto_delete_duration else "Disabled"
+            ),
+            inline=False
+        )
+        await ctx.send(
+            view=embed_to_view(embed)
+        )
+    # ======================================
+    # AUTO DELETE COMMAND
+    # ======================================
+    @greet.command(
+        name="autodelete",
+        aliases=["autodel"],
+        help="Sets welcome message auto-delete duration."
+    )
     @blacklist_check()
     @ignore_check()
     @commands.has_permissions(administrator=True)
     @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
-    async def greet_config(self, ctx):
-        async with connect('welcome.db') as db:
-            async with db.execute("SELECT * FROM welcome WHERE guild_id = ?", (ctx.guild.id,)) as cursor:
-                row = await cursor.fetchone()
-
-        if row:
-            _, welcome_type, welcome_message, channel_id, embed_data, auto_delete_duration = row
-            response_type = "Simple" if welcome_type == "simple" else "Embed"
-
-            embed = discord.Embed(
-                title=f"Greet Configuration for {ctx.guild.name}",
-                color=0x000000
-            )
-
-            embed.add_field(name="Response Type", value=response_type, inline=False)
-
-            if welcome_type == "simple":
-                details = f"Message Content: {welcome_message or 'None'}"
-                embed.add_field(name="Details", value=details[:1024], inline=False)
-            else:
-                embed_details = json.loads(embed_data) if embed_data else {}
-                formatted_embed_data = "\n".join(
-                    f"{key.replace('_', ' ').title()}: {value or 'None'}" for key, value in embed_details.items()
-                ) or "None"
-
-                for i, chunk in enumerate([formatted_embed_data[i:i+1024] for i in range(0, len(formatted_embed_data), 1024)]):
-                    embed.add_field(name=f"Embed Data Part {i+1}", value=chunk, inline=False)
-
-            greet_channel = self.bot.get_channel(channel_id)
-            channel_display = greet_channel.mention if greet_channel else "None"
-            auto_delete_duration = f"{auto_delete_duration} seconds" if auto_delete_duration else "None"
-
-            embed.add_field(name="Greet Channel", value=channel_display, inline=False)
-            embed.add_field(name="Auto Delete Duration", value=auto_delete_duration, inline=False)
-            await ctx.send(view = embed_to_view(embed))
-        else:
-            error = discord.Embed(
-                description=f"No welcome message has been set for {ctx.guild.name}! Please set a welcome message first using `{ctx.prefix}greet setup`",
-                color=0x000000
-            )
-            error.set_author(name="Greet is not configured!", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            await ctx.send(view = embed_to_view(error))
-
-
-    @greet.command(name="autodelete", aliases=["autodel"], help="Sets the auto-delete duration for the welcome message.")
-    @blacklist_check()
-    @ignore_check()
-    @commands.has_permissions(administrator=True)
-    @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
     async def greet_autodelete(self, ctx, time: str):
-        
-        if time.endswith("s"):
-            seconds = int(time[:-1])
-            if 3 <= seconds <= 300:
-                auto_delete_duration = seconds
-            else:
-                await ctx.send("Auto delete time should be between 3 seconds and 300 seconds.")
-                return
-        elif time.endswith("m"):
-            minutes = int(time[:-1])
-            if 1 <= minutes <= 5:
-                auto_delete_duration = minutes * 60  
-            else:
-                await ctx.send("Auto delete time should be between 1 minute and 5 minutes.")
-                return
+        match = re.fullmatch(
+            r"(\d+)(s|m)",
+            time.lower()
+        )
+        if not match:
+            return await ctx.send(
+                "Invalid format. Use `10s` or `2m`."
+            )
+        value = int(match.group(1))
+        unit = match.group(2)
+        if unit == "s":
+            if not 3 <= value <= 300:
+                return await ctx.send(
+                    "Time must be between 3 and 300 seconds."
+                )
+            seconds = value
         else:
-            await ctx.send("Invalid time format. Please use 's' for seconds and 'm' for minutes.")
-            return
-
-        
-        async with connect('welcome.db') as db:
-            await db.execute("""
-            UPDATE welcome
-            SET auto_delete_duration = ?
-            WHERE guild_id = ?
-            """, (auto_delete_duration, ctx.guild.id))
+            if not 1 <= value <= 5:
+                return await ctx.send(
+                    "Time must be between 1 and 5 minutes."
+                )
+            seconds = value * 60
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                "SELECT 1 FROM welcome WHERE guild_id = ?",
+                (ctx.guild.id,)
+            ) as cursor:
+                exists = await cursor.fetchone()
+            if not exists:
+                return await ctx.send(
+                    f"Configure welcome first using "
+                    f"`{ctx.prefix}greet setup`."
+                )
+            await db.execute(
+                """
+                UPDATE welcome
+                SET auto_delete_duration = ?
+                WHERE guild_id = ?
+                """,
+                (seconds, ctx.guild.id)
+            )
             await db.commit()
-
-        await ctx.send(f"{emojis.ZTICK} Auto delete duration has been set to **{auto_delete_duration}** seconds.")
-
-
-
-    @greet.command(name="edit", help="Edits the current welcome message settings for the server.")
+        await ctx.send(
+            f"{emojis.ZTICK} Auto-delete duration set to "
+            f"**{seconds} seconds**."
+        )
+    # ======================================
+    # EDIT COMMAND
+    # ======================================
+    @greet.command(
+        name="edit",
+        help="Edits welcome message settings."
+    )
     @blacklist_check()
     @ignore_check()
     @commands.has_permissions(administrator=True)
     @commands.cooldown(1, 6, commands.BucketType.user)
-    @commands.max_concurrency(1, per=commands.BucketType.default, wait=False)
     async def greet_edit(self, ctx):
-        async with connect('welcome.db') as db:
-            async with db.execute("SELECT welcome_type, welcome_message, embed_data FROM welcome WHERE guild_id = ?", (ctx.guild.id,)) as cursor:
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                """
+                SELECT welcome_type, welcome_message, embed_data
+                FROM welcome
+                WHERE guild_id = ?
+                """,
+                (ctx.guild.id,)
+            ) as cursor:
                 row = await cursor.fetchone()
-
-        if row is None:
-            error = discord.Embed(description=f"No welcome message has been set for {ctx.guild.name}! Please set a welcome message first using `{ctx.prefix}greet setup`", color=0x000000)
-            error.set_author(name="Greet is not configured!", icon_url="https://cdn.discordapp.com/emojis/1294218790082711553.png")
-            await ctx.send(view = embed_to_view(error))
-            return
-
+        if not row:
+            return await ctx.send(
+                f"No welcome configuration found. "
+                f"Use `{ctx.prefix}greet setup`."
+            )
         welcome_type, welcome_message, embed_data = row
-
-        cancel_flag = False  
-
         if welcome_type == "simple":
             embed = discord.Embed(
                 title="Edit Welcome Message",
-                description=f"**Response Type:** Simple\n**Message Content:** {welcome_message or 'None'}",
+                description=(
+                    f"**Response Type:** Simple\n"
+                    f"**Message Content:**\n"
+                    f"{(welcome_message or 'None')[:3500]}"
+                ),
                 color=0x000000
             )
-            edit_button = Button(label="Edit", style=discord.ButtonStyle.primary)
-            cancel_button = Button(label="Cancel", style=discord.ButtonStyle.danger)
-
-            async def cancel_button_callback(interaction):
-                nonlocal cancel_flag
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to cancel the setup.", ephemeral=True)
-                    return
-                await interaction.response.send_message("Setup has been canceled.", ephemeral=True)
-                cancel_flag = True  
-                view.clear_items()  
-                await interaction.message.edit(view = embed_to_view(embed, view = view))
-
-            cancel_button.callback = cancel_button_callback
-
-            async def edit_button_callback(interaction):
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to edit the welcome message.", ephemeral=True)
-                    return
-
-                await interaction.response.send_message("Please provide the new welcome message:", ephemeral=True)
-                try:
-                    new_message = await self.bot.wait_for(
-                        "message",
-                        check=lambda m: m.author == ctx.author and m.channel == ctx.channel,
-                        timeout=600
+            view = View(timeout=600)
+            edit_button = Button(
+                label="Edit",
+                style=discord.ButtonStyle.primary
+            )
+            cancel_button = Button(
+                label="Cancel",
+                style=discord.ButtonStyle.danger
+            )
+            async def edit_callback(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot edit this configuration.",
+                        ephemeral=True
                     )
-                    if cancel_flag:  
-                        await ctx.send("Setup was canceled. No changes were made.")
-                        return
-                    await new_message.delete()
-                    async with connect('welcome.db') as db:
-                        await db.execute("UPDATE welcome SET welcome_message = ? WHERE guild_id = ?", (new_message.content, ctx.guild.id))
+                await interaction.response.send_message(
+                    "Enter the new welcome message.",
+                    ephemeral=True
+                )
+                try:
+                    msg = await self.bot.wait_for(
+                        "message",
+                        timeout=600,
+                        check=lambda m: (
+                            m.author.id == ctx.author.id
+                            and m.channel.id == ctx.channel.id
+                        )
+                    )
+                    async with connect("welcome.db") as db:
+                        await db.execute(
+                            """
+                            UPDATE welcome
+                            SET welcome_message = ?
+                            WHERE guild_id = ?
+                            """,
+                            (msg.content, ctx.guild.id)
+                        )
                         await db.commit()
-
-                    embed.description = f"**Response Type:** Simple\n**Message Content:** {new_message.content}"
+                    embed.description = (
+                        f"**Response Type:** Simple\n"
+                        f"**Message Content:**\n{msg.content[:3500]}"
+                    )
                     edit_button.disabled = True
                     cancel_button.disabled = True
-                    await interaction.message.edit(view = embed_to_view(embed, view = view))
-                    await ctx.send("Welcome message has been successfully updated.")
+                    await interaction.message.edit(
+                        view=embed_to_view(embed, view=view)
+                    )
+                    await ctx.send(
+                        f"{emojis.TICK} Welcome message updated."
+                    )
                 except asyncio.TimeoutError:
-                    await ctx.send("You took too long to respond.")
-                except Exception as e:
-                    await ctx.send(f"An error occurred: {e}")
-
-            edit_button.callback = edit_button_callback
-            view = View()
+                    await ctx.send(
+                        "Editing timed out."
+                    )
+            async def cancel_callback(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot cancel this operation.",
+                        ephemeral=True
+                    )
+                await interaction.response.defer()
+                view.clear_items()
+                embed.description = "Editing cancelled."
+                await interaction.message.edit(
+                    view=embed_to_view(embed, view=view)
+                )
+            edit_button.callback = edit_callback
+            cancel_button.callback = cancel_callback
             view.add_item(edit_button)
             view.add_item(VariableButton(ctx.author))
             view.add_item(cancel_button)
-            
-            await ctx.send(view = embed_to_view(embed, view = view))
-
+            await ctx.send(
+                view=embed_to_view(embed, view=view)
+            )
         elif welcome_type == "embed":
-            embed_data_json = json.loads(embed_data) if embed_data else {}
-            formatted_embed_data = "\n".join(
-                f"{key.replace('_', ' ').title()}: {value or 'None'}" for key, value in embed_data_json.items()
-            ) or "None"
+            try:
+                data = json.loads(embed_data or "{}")
+            except (ValueError, TypeError):
+                return await ctx.send(
+                    "Invalid embed configuration. Please reset and configure again."
+                )
+            view = View(timeout=600)
             embed = discord.Embed(
-                title="Edit Welcome Message",
-                description=f"**Response Type:** Embed\n**Embed Data:**\n```{formatted_embed_data}```",
+                title="Edit Welcome Embed",
+                description="Select an embed field to edit.",
                 color=0x000000
             )
-
-            select_menu = Select(
-                placeholder="Select an embed field to edit",
+            select = Select(
+                placeholder="Select an embed field",
                 options=[
-                    discord.SelectOption(label=field.replace('_', ' ').title(), value=field)
-                    for field in embed_data_json.keys()
+                    discord.SelectOption(
+                        label=key.replace("_", " ").title(),
+                        value=key
+                    )
+                    for key in data
                 ]
             )
-
-            cancel_button = Button(label="Cancel", style=discord.ButtonStyle.danger)
-
-            async def cancel_button_callback(interaction):
-                nonlocal cancel_flag
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to cancel the setup.", ephemeral=True)
-                    return
-                await interaction.response.send_message("Setup has been canceled.", ephemeral=True)
-                cancel_flag = True  
-                view.clear_items()  
-                await interaction.message.edit(view = embed_to_view(embed, view = view))
-
-            cancel_button.callback = cancel_button_callback
-
             async def select_callback(interaction):
-                nonlocal cancel_flag
-                if interaction.user != ctx.author:
-                    await interaction.response.send_message("You are not authorized to edit this embed.", ephemeral=True)
-                    return
-
-                selected_option = select_menu.values[0]
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot edit this embed.",
+                        ephemeral=True
+                    )
+                selected = select.values[0]
+                await interaction.response.send_message(
+                    f"Enter the new value for **{selected}**.",
+                    ephemeral=True
+                )
+                try:
+                    msg = await self.bot.wait_for(
+                        "message",
+                        timeout=600,
+                        check=lambda m: (
+                            m.author.id == ctx.author.id
+                            and m.channel.id == ctx.channel.id
+                        )
+                    )
+                    value = msg.content.strip()
+                    if selected == "color":
+                        color_code = value.lstrip("#")
+                        if not re.fullmatch(
+                            r"(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})",
+                            color_code
+                        ):
+                            return await ctx.send(
+                                "Invalid hex color."
+                            )
+                        data[selected] = int(color_code, 16)
+                    elif selected in [
+                        "footer_icon",
+                        "author_icon",
+                        "thumbnail",
+                        "image"
+                    ]:
+                        if value not in [
+                            "{user_avatar}",
+                            "{server_icon}"
+                        ] and not re.match(
+                            r"^https?://",
+                            value,
+                            re.IGNORECASE
+                        ):
+                            return await ctx.send(
+                                "Please enter a valid HTTP or HTTPS URL."
+                            )
+                        data[selected] = value
+                    else:
+                        data[selected] = value
+                    async with connect("welcome.db") as db:
+                        await db.execute(
+                            """
+                            UPDATE welcome
+                            SET embed_data = ?,
+                                welcome_message = ?
+                            WHERE guild_id = ?
+                            """,
+                            (
+                                json.dumps(data),
+                                data.get("message", ""),
+                                ctx.guild.id
+                            )
+                        )
+                        await db.commit()
+                    embed.description = (
+                        "**Updated Embed Data:**\n"
+                        f"```json\n{json.dumps(data, indent=2)[:3500]}\n```"
+                    )
+                    await interaction.message.edit(
+                        view=embed_to_view(embed, view=None)
+                    )
+                    await ctx.send(
+                        f"{emojis.TICK} Embed data updated successfully."
+                    )
+                except asyncio.TimeoutError:
+                    await ctx.send(
+                        "Editing timed out."
+                    )
+            select.callback = select_callback
+            cancel = Button(
+                label="Cancel",
+                style=discord.ButtonStyle.danger
+            )
+            async def cancel_callback(interaction):
+                if interaction.user.id != ctx.author.id:
+                    return await interaction.response.send_message(
+                        "You cannot cancel this operation.",
+                        ephemeral=True
+                    )
                 await interaction.response.defer()
-
-                while not cancel_flag:  
-                    try:
-                        if selected_option == "message":
-                            await ctx.send("Enter the welcome message content:")
-                            msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                            embed_data_json["message"] = msg.content
-
-                        elif selected_option == "title":
-                            await ctx.send("Enter the embed title:")
-                            msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                            embed_data_json["title"] = msg.content
-
-                        elif selected_option == "description":
-                            await ctx.send("Enter the embed description:")
-                            msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                            embed_data_json["description"] = msg.content
-
-                        elif selected_option == "color":
-                            await ctx.send("Enter a hex color (e.g., #3498db or 3498db):")
-                            msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                            color_code = msg.content.lstrip("#")
-                            if all(c in "0123456789abcdefABCDEF" for c in color_code) and len(color_code) in {3, 6}:
-                                embed_data_json["color"] = int(color_code.lstrip("#"), 16)
-                            else:
-                                await ctx.send("Invalid color code. Please enter a valid hex color.")
-                                continue  
-
-                        elif selected_option in ["footer_text", "footer_icon", "author_name", "author_icon", "thumbnail", "image"]:
-                            await ctx.send(f"Enter the URL or text for {selected_option.replace('_', ' ')}:")
-                            msg = await self.bot.wait_for("message", check=lambda m: m.author == ctx.author and m.channel == ctx.channel)
-                            url_or_text = msg.content
-                            if selected_option in ["footer_icon", "author_icon", "thumbnail", "image"]:
-                                if url_or_text.startswith("http") or url_or_text in ["{user_avatar}", "{server_icon}"]:
-                                    embed_data_json[selected_option] = url_or_text
-                                else:
-                                    await ctx.send("Invalid URL. Please enter a valid image URL or a supported placeholder ({user_avatar} or {server_icon}).")
-                                    continue  
-                            else:
-                                embed_data_json[selected_option] = url_or_text
-
-                        async with connect('welcome.db') as db:
-                            await db.execute("UPDATE welcome SET embed_data = ? WHERE guild_id = ?", (json.dumps(embed_data_json), ctx.guild.id))
-                            await db.commit()
-
-                        embed.description = f"**Response Type:** Embed\n**Embed Data:**\n```{json.dumps(embed_data_json, indent=4)}```"
-                        await interaction.message.edit(view = embed_to_view(embed, view = None))
-                        await ctx.send("Embed data has been successfully updated.")
-                        break 
-                    except asyncio.TimeoutError:
-                        await ctx.send("You took too long to respond.")
-                        break
-                    except Exception as e:
-                        await ctx.send(f"An error occurred: {e}")
-                        break
-
-            select_menu.callback = select_callback
-            view = View()
-            view.add_item(select_menu)
+                view.clear_items()
+                embed.description = "Editing cancelled."
+                await interaction.message.edit(
+                    view=embed_to_view(embed, view=view)
+                )
+            cancel.callback = cancel_callback
+            view.add_item(select)
             view.add_item(VariableButton(ctx.author))
-            view.add_item(cancel_button)
-            
-            await ctx.send(view = embed_to_view(embed, view = view))
-
-
+            view.add_item(cancel)
+            await ctx.send(
+                view=embed_to_view(embed, view=view)
+            )
+    # ======================================
+    # MEMBER JOIN EVENT
+    # ======================================
+    @commands.Cog.listener()
+    async def on_member_join(self, member):
+        async with connect("welcome.db") as db:
+            async with db.execute(
+                """
+                SELECT welcome_type,
+                       welcome_message,
+                       channel_id,
+                       embed_data,
+                       auto_delete_duration
+                FROM welcome
+                WHERE guild_id = ?
+                """,
+                (member.guild.id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        if not row:
+            return
+        (
+            welcome_type,
+            welcome_message,
+            channel_id,
+            embed_data,
+            delete_after
+        ) = row
+        if not channel_id:
+            return
+        channel = member.guild.get_channel(channel_id)
+        if channel is None:
+            return
+        placeholders = self.get_placeholders(member)
+        try:
+            if welcome_type == "simple":
+                if not welcome_message:
+                    return
+                message = await channel.send(
+                    self.safe_format(
+                        welcome_message,
+                        placeholders
+                    )
+                )
+            elif welcome_type == "embed":
+                if not embed_data:
+                    return
+                data = json.loads(embed_data)
+                color = data.get("color")
+                embed = discord.Embed(
+                    title=self.safe_format(
+                        data.get("title"),
+                        placeholders
+                    ) or None,
+                    description=self.safe_format(
+                        data.get("description"),
+                        placeholders
+                    ) or None,
+                    color=(
+                        discord.Color(color)
+                        if isinstance(color, int)
+                        else discord.Color(0x2f3136)
+                    )
+                )
+                if data.get("footer_text"):
+                    embed.set_footer(
+                        text=self.safe_format(
+                            data["footer_text"],
+                            placeholders
+                        ),
+                        icon_url=self.safe_format(
+                            data.get("footer_icon"),
+                            placeholders
+                        ) or None
+                    )
+                if data.get("author_name"):
+                    embed.set_author(
+                        name=self.safe_format(
+                            data["author_name"],
+                            placeholders
+                        ),
+                        icon_url=self.safe_format(
+                            data.get("author_icon"),
+                            placeholders
+                        ) or None
+                    )
+                if data.get("thumbnail"):
+                    embed.set_thumbnail(
+                        url=self.safe_format(
+                            data["thumbnail"],
+                            placeholders
+                        )
+                    )
+                if data.get("image"):
+                    embed.set_image(
+                        url=self.safe_format(
+                            data["image"],
+                            placeholders
+                        )
+                    )
+                content = self.safe_format(
+                    data.get("message", ""),
+                    placeholders
+                ) or None
+                message = await channel.send(
+                    content=content,
+                    embed=embed
+                )
+            else:
+                return
+            if delete_after and delete_after > 0:
+                await message.delete(
+                    delay=delete_after
+                )
+        except (
+            discord.HTTPException,
+            discord.Forbidden,
+            ValueError,
+            TypeError,
+            KeyError
+        ) as error:
+            print(
+                f"[WELCOMER ERROR] Guild {member.guild.id}: {error}"
+            )
+# ==========================================
+# COG SETUP
+# ==========================================
+async def setup(bot):
+    await bot.add_cog(
+        Welcomer(bot)
+    )
